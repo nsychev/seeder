@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - run: go test ./...
+
+      - name: Build release archives
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          platforms="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
+          for platform in $platforms; do
+            goos="${platform%/*}"
+            goarch="${platform#*/}"
+            name="seeder_${TAG}_${goos}_${goarch}"
+            bin="seeder"
+            if [ "$goos" = "windows" ]; then bin="seeder.exe"; fi
+
+            echo "==> building $name"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "dist/$bin" .
+
+            cp README.md LICENSE THIRD-PARTY-NOTICES.txt dist/
+            docs="README.md LICENSE THIRD-PARTY-NOTICES.txt"
+            if [ "$goos" = "windows" ]; then
+              (cd dist && zip -q "${name}.zip" "$bin" $docs)
+            else
+              (cd dist && tar -czf "${name}.tar.gz" "$bin" $docs)
+            fi
+            rm -f "dist/$bin"
+          done
+          rm -f dist/README.md dist/LICENSE dist/THIRD-PARTY-NOTICES.txt
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -l dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes
+          fi
